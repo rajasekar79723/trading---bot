@@ -9,7 +9,7 @@ from flask import Flask, jsonify
 
 app = Flask(__name__)
 
-# --- MULTI-SYMBOL SETTINGS (10 SYMBOLS) ---
+# --- MULTI-SYMBOL SETTINGS ---
 SYMBOLS = {
     "^NSEI": "NIFTY 50",
     "^NSEBANK": "BANK NIFTY",
@@ -29,6 +29,9 @@ TG_CHAT = os.environ.get("TG_CHAT", "")
 
 # ஒவ்வொரு சிம்பலுக்கும் லாஸ்ட் சிக்னலை தனித்தனியா சேமிக்க
 last_signals = {sym: "NONE" for sym in SYMBOLS.keys()}
+
+# ஆக்டிவ் டிரேட்களை நினைவு வைக்க (Entry, SL, Target)
+active_trades = {} 
 
 def send_tg(msg):
     if not TG_TOKEN or not TG_CHAT:
@@ -78,59 +81,91 @@ def calculate_supertrend(df, period=14, multiplier=3.0):
         else:
             supertrend.iloc[i] = final_upperband.iloc[i]
             
-    return direction, supertrend
+    return direction, supertrend, atr
 
-def get_signal_data(symbol):
+def check_market_and_alert(sym, name):
     try:
-        df = yf.download(tickers=symbol, period="5d", interval=INTERVAL, progress=False)
+        df = yf.download(tickers=sym, period="5d", interval=INTERVAL, progress=False)
         if len(df) < 50:
-            return None
+            return
 
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = [col[0] for col in df.columns]
 
-        trend, st_line = calculate_supertrend(df, period=14, multiplier=3.0)
+        trend, st_line, atr = calculate_supertrend(df, period=14, multiplier=3.0)
         
         current_trend = trend.iloc[-1]
         prev_trend = trend.iloc[-2]
         current_price = df['Close'].iloc[-1]
+        current_low = df['Low'].iloc[-1]
+        current_high = df['High'].iloc[-1]
+        current_atr = atr.iloc[-1]
 
+        # 1. CHECK IF THERE IS AN ACTIVE TRADE FOR THIS SYMBOL
+        if sym in active_trades:
+            trade = active_trades[sym]
+            
+            if trade["side"] == "BUY":
+                if current_price <= trade["sl"]:
+                    send_tg(f"🛑 SL HIT\nSymbol: {name}\nPrice: {current_price:.2f}")
+                    del active_trades[sym]
+                    return # Exit this function, wait for next cycle
+                elif current_price >= trade["target"]:
+                    send_tg(f"🎯 TARGET HIT\nSymbol: {name}\nPrice: {current_price:.2f}")
+                    del active_trades[sym]
+                    return
+                    
+            elif trade["side"] == "SELL":
+                if current_price >= trade["sl"]:
+                    send_tg(f"🛑 SL HIT\nSymbol: {name}\nPrice: {current_price:.2f}")
+                    del active_trades[sym]
+                    return
+                elif current_price <= trade["target"]:
+                    send_tg(f"🎯 TARGET HIT\nSymbol: {name}\nPrice: {current_price:.2f}")
+                    del active_trades[sym]
+                    return
+
+        # 2. CHECK FOR NEW ENTRIES
         signal = "NONE"
         if prev_trend == -1 and current_trend == 1:
             signal = "BUY"
         elif prev_trend == 1 and current_trend == -1:
             signal = "SELL"
 
-        return {
-            "price": float(current_price),
-            "trend": int(current_trend),
-            "signal": signal
-        }
-    except Exception as e:
-        print(f"❌ {symbol} Error: {e}")
-        return None
+        if signal != "NONE" and signal != last_signals[sym]:
+            if signal == "BUY":
+                # Calculate SL and Target like Pine Script
+                sl = current_low - (current_atr * 5)
+                risk = abs(current_price - sl)
+                target = current_price + risk # 1:1 R:R (TP2)
+                
+                active_trades[sym] = {"side": "BUY", "entry": current_price, "sl": sl, "target": target}
+                msg = f"🚨 ALGO ALERT: BUY\nSymbol: {name}\nPrice: {current_price:.2f}\nSL: {sl:.2f}\nTarget: {target:.2f}"
+                send_tg(msg)
+                
+            elif signal == "SELL":
+                sl = current_high + (current_atr * 5)
+                risk = abs(sl - current_price)
+                target = current_price - risk
+                
+                active_trades[sym] = {"side": "SELL", "entry": current_price, "sl": sl, "target": target}
+                msg = f"🚨 ALGO ALERT: SELL\nSymbol: {name}\nPrice: {current_price:.2f}\nSL: {sl:.2f}\nTarget: {target:.2f}"
+                send_tg(msg)
 
-def check_market_and_alert(sym, name):
-    data = get_signal_data(sym)
-    if not data:
-        return
-        
-    signal = data["signal"]
-    
-    # டுப்ளிகேட் அலர்ட் வராம இருக்க செக் பண்றோம்
-    if signal != "NONE" and signal != last_signals[sym]:
-        msg = f"🚨 ALGO ALERT: {signal}\nSymbol: {name} ({sym})\nPrice: {data['price']:.2f}"
-        send_tg(msg)
-        last_signals[sym] = signal
-    elif signal == "NONE":
-        last_signals[sym] = "NONE"
+            last_signals[sym] = signal
+            
+        elif signal == "NONE" and sym not in active_trades:
+             last_signals[sym] = "NONE"
+
+    except Exception as e:
+        print(f"❌ {sym} Error: {e}")
 
 def bot_loop():
     while True:
         print("🔄 Checking All Markets...")
         for sym, name in SYMBOLS.items():
             check_market_and_alert(sym, name)
-            time.sleep(2) # Yahoo Finance-ஐ அதிகமா துரத்தாம இருக்க 2 செகண்ட் கேப்
+            time.sleep(2) # Yahoo Finance gap
         time.sleep(900) # 15 minutes wait
 
 @app.route('/')
@@ -144,10 +179,9 @@ def test_tg():
 
 @app.route('/check_signal')
 def check_signal():
-    # எல்லா சிம்பல்ஸோட தற்போதைய நிலையையும் காட்டும்
     results = {}
     for sym, name in SYMBOLS.items():
-        results[name] = get_signal_data(sym)
+        results[name] = {"active_trade": active_trades.get(sym, "None")}
     return jsonify(results)
 
 if __name__ == "__main__":
